@@ -24,6 +24,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.File
+import java.io.FileOutputStream
 import java.util.Collections
 import java.util.Locale
 
@@ -46,6 +48,7 @@ class CaptureService : AccessibilityService() {
     private var panelLp: WindowManager.LayoutParams? = null
     private var btnSave: TextView? = null
     private var btnAuto: TextView? = null
+    private var panelBody: LinearLayout? = null
     private var overlay: View? = null
     private var busy = false
 
@@ -62,6 +65,9 @@ class CaptureService : AccessibilityService() {
     private var autoSame = 0
     private var autoPrev: IntArray? = null
     private var autoUris: MutableList<Uri> = Collections.synchronizedList(ArrayList())
+    private var autoFiles: MutableList<File> = Collections.synchronizedList(ArrayList())
+    private var autoMode = Prefs.AUTO_BOTH
+    private var autoTmp: File? = null
 
     // ---------------------------------------------------------------- ciclo di vita
 
@@ -69,7 +75,7 @@ class CaptureService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        showPanel()
+        if (Prefs.getInt(this, Prefs.KEY_PANEL_HIDDEN, 0) == 0) showPanel()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -217,13 +223,29 @@ class CaptureService : AccessibilityService() {
             layoutParams = LinearLayout.LayoutParams(dp(54), dp(30))
         }
         p.addView(handle)
-        p.addView(roundButton("✂", 0xFF1E88E5.toInt()) { startLasso() })
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        body.addView(roundButton("✂", 0xFF1E88E5.toInt()) { startLasso() })
         btnSave = roundButton("💾", 0xFF43A047.toInt()) { saveAll() }
-        p.addView(btnSave)
+        body.addView(btnSave)
         btnAuto = roundButton("▶", 0xFFF4511E.toInt()) {
             if (autoRunning) stopAuto("Interrotto") else startRegionSelect()
         }
-        p.addView(btnAuto)
+        body.addView(btnAuto)
+        val close = TextView(this).apply {
+            text = "✕"
+            setTextColor(0xFFBDBDBD.toInt())
+            textSize = 15f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(54), dp(34))
+            setOnClickListener { hidePanel() }
+        }
+        body.addView(close)
+        p.addView(body)
+        panelBody = body
+        body.visibility = if (Prefs.getInt(this, Prefs.KEY_PANEL_COLLAPSED, 0) == 1) View.GONE else View.VISIBLE
 
         val dm = resources.displayMetrics
         val lp = WindowManager.LayoutParams(
@@ -238,26 +260,43 @@ class CaptureService : AccessibilityService() {
             y = Prefs.getInt(this@CaptureService, Prefs.KEY_PANEL_Y, dm.heightPixels / 3)
         }
 
-        // Trascina il pannello tenendo premuto ⋮⋮
+        // ⋮⋮: trascina per spostare, tocca per ridurre/espandere il pannello
         handle.setOnTouchListener(object : View.OnTouchListener {
             var sx = 0f
             var sy = 0f
             var ox = 0
             var oy = 0
+            var moved = false
             override fun onTouch(v: View, e: MotionEvent): Boolean {
                 val l = panelLp ?: return false
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         sx = e.rawX; sy = e.rawY; ox = l.x; oy = l.y
+                        moved = false
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        l.x = ox + (e.rawX - sx).toInt()
-                        l.y = oy + (e.rawY - sy).toInt()
-                        panel?.let { pv -> try { wm?.updateViewLayout(pv, l) } catch (_: Exception) { } }
+                        val dx = e.rawX - sx
+                        val dy = e.rawY - sy
+                        if (Math.abs(dx) > dp(8) || Math.abs(dy) > dp(8)) moved = true
+                        if (moved) {
+                            l.x = ox + dx.toInt()
+                            l.y = oy + dy.toInt()
+                            panel?.let { pv -> try { wm?.updateViewLayout(pv, l) } catch (_: Exception) { } }
+                        }
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_X, l.x)
-                        Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_Y, l.y)
+                    MotionEvent.ACTION_UP -> {
+                        if (moved) {
+                            Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_X, l.x)
+                            Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_Y, l.y)
+                        } else {
+                            toggleCollapsed()
+                        }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (moved) {
+                            Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_X, l.x)
+                            Prefs.setInt(this@CaptureService, Prefs.KEY_PANEL_Y, l.y)
+                        }
                     }
                 }
                 return true
@@ -280,6 +319,42 @@ class CaptureService : AccessibilityService() {
             val n = Store.queueCount(this)
             btnSave?.text = if (n == 0) "💾" else "💾\n$n"
             btnSave?.textSize = if (n == 0) 17f else 13f
+        }
+    }
+
+    private fun toggleCollapsed() {
+        val body = panelBody ?: return
+        val collapse = body.visibility == View.VISIBLE
+        if (collapse && autoRunning) {
+            toast("Lo sfoglia automatico è in corso: fermalo prima con ■")
+            return
+        }
+        body.visibility = if (collapse) View.GONE else View.VISIBLE
+        Prefs.setInt(this, Prefs.KEY_PANEL_COLLAPSED, if (collapse) 1 else 0)
+    }
+
+    fun isPanelShown(): Boolean = panel != null
+
+    /** ✕ sul pannello: lo toglie dallo schermo. Ricompare aprendo l'app. */
+    fun hidePanel() {
+        if (autoRunning) {
+            toast("Lo sfoglia automatico è in corso: fermalo prima con ■")
+            return
+        }
+        if (busy) return
+        Prefs.setInt(this, Prefs.KEY_PANEL_HIDDEN, 1)
+        panel?.let { p -> try { wm?.removeView(p) } catch (_: Throwable) { } }
+        panel = null
+        panelBody = null
+        btnSave = null
+        btnAuto = null
+        toast("Pannello nascosto: apri Atlante Cattura per farlo ricomparire")
+    }
+
+    fun showPanelAgain() {
+        handler.post {
+            Prefs.setInt(this, Prefs.KEY_PANEL_HIDDEN, 0)
+            if (panel == null) showPanel()
         }
     }
 
@@ -592,6 +667,12 @@ class CaptureService : AccessibilityService() {
         autoPrev = null
         autoFolder = Store.newFolder("Pagine_")
         autoUris = Collections.synchronizedList(ArrayList())
+        autoFiles = Collections.synchronizedList(ArrayList())
+        autoMode = Prefs.get(this, Prefs.KEY_AUTO_PDF)
+        // "Solo PDF": le pagine vanno in una cartella privata dell'app, poi vengono cancellate
+        autoTmp = if (autoMode == Prefs.AUTO_PDF_ONLY)
+            File(filesDir, "pagine_tmp/" + autoFolder.substringAfterLast('/')).apply { mkdirs() }
+        else null
         btnAuto?.text = "■"
         val gen = autoGen
         // Niente toast qui: finirebbe dentro il primo screenshot
@@ -608,32 +689,74 @@ class CaptureService : AccessibilityService() {
         val pages = autoPage
         val folder = autoFolder
         val uris = autoUris
+        val files = autoFiles
+        val mode = autoMode
+        val tmp = autoTmp
         if (msg != null) {
             toast(
-                if (pages == 0) "$msg · nessuna pagina salvata"
-                else "$msg · $pages pagine in ${Store.prettyFolder(folder)}"
+                when {
+                    pages == 0 -> "$msg · nessuna pagina salvata"
+                    mode == Prefs.AUTO_PDF_ONLY -> "$msg · $pages pagine catturate"
+                    else -> "$msg · $pages pagine in ${Store.prettyFolder(folder)}"
+                }
             )
         }
-        if (pages > 0 && Prefs.get(this, Prefs.KEY_AUTO_PDF) == 1) {
-            // Stesso thread dei salvataggi: parte solo quando tutte le pagine sono state scritte
-            Store.io.execute {
-                val list = synchronized(uris) { ArrayList(uris) }
-                handler.post { toast("Creo il PDF di ${list.size} pagine…") }
-                val pdfName = folder.substringAfterLast('/') + ".pdf"
-                val made = try {
-                    Store.savePdf(this, pdfName) { out ->
+        if (pages == 0) {
+            tmp?.deleteRecursively()
+            return
+        }
+        if (mode == Prefs.AUTO_IMAGES) return
+
+        // Stesso thread dei salvataggi: parte solo quando tutte le pagine sono state scritte
+        Store.io.execute {
+            val pdfName = folder.substringAfterLast('/') + ".pdf"
+            var made = 0
+            try {
+                if (mode == Prefs.AUTO_PDF_ONLY) {
+                    val list = synchronized(files) { ArrayList(files) }
+                    handler.post { toast("Creo il PDF di ${list.size} pagine…") }
+                    made = Store.savePdf(this, pdfName) { out ->
+                        PdfMaker.write(out, list.size, { i -> PdfMaker.decodeFile(list[i]) }, null)
+                    }.first
+                } else {
+                    val list = synchronized(uris) { ArrayList(uris) }
+                    handler.post { toast("Creo il PDF di ${list.size} pagine…") }
+                    made = Store.savePdf(this, pdfName) { out ->
                         PdfMaker.write(out, list.size, { i -> PdfMaker.decodeUri(this, list[i]) }, null)
                     }.first
-                } catch (t: Throwable) {
-                    Diag.error(this, "PDF sfoglia automatico", t)
-                    0
                 }
-                handler.post {
-                    toast(
-                        if (made > 0) "PDF pronto: Download/Atlante/$pdfName ($made pagine)"
-                        else "PDF non creato (vedi Diagnostica)"
-                    )
+            } catch (t: Throwable) {
+                Diag.error(this, "PDF sfoglia automatico", t)
+            }
+
+            var rescued = 0
+            if (mode == Prefs.AUTO_PDF_ONLY) {
+                if (made > 0) {
+                    tmp?.deleteRecursively()
+                } else {
+                    // Il PDF non è riuscito: non perdo le pagine, le metto nella Galleria
+                    val list = synchronized(files) { ArrayList(files) }
+                    list.forEachIndexed { i, f ->
+                        val ok = try {
+                            Store.saveJpegFile(this, f, String.format(Locale.US, "pagina_%03d.jpg", i + 1), folder)
+                        } catch (t: Throwable) {
+                            Diag.error(this, "recupero pagina ${i + 1}", t)
+                            false
+                        }
+                        if (ok) rescued++
+                    }
+                    if (rescued == list.size) tmp?.deleteRecursively()
                 }
+            }
+
+            handler.post {
+                toast(
+                    when {
+                        made > 0 -> "PDF pronto: Download/Atlante/$pdfName ($made pagine)"
+                        rescued > 0 -> "PDF non creato: $rescued pagine salvate come immagini in ${Store.prettyFolder(folder)}"
+                        else -> "PDF non creato (vedi Diagnostica)"
+                    }
+                )
             }
         }
     }
@@ -673,17 +796,30 @@ class CaptureService : AccessibilityService() {
                 val n = autoPage
                 val folder = autoFolder
                 val uris = autoUris
+                val files = autoFiles
+                val tmp = autoTmp
                 btnAuto?.text = "■\n$n"
                 btnAuto?.textSize = 13f
                 Store.io.execute {
                     val name = String.format(Locale.US, "pagina_%03d.jpg", n)
-                    val uri = try {
-                        Store.saveBitmapUri(this, img, name, folder, true)
-                    } catch (t: Throwable) {
-                        Diag.error(this, "salvataggio pagina $n", t)
-                        null
+                    if (tmp != null) {
+                        val f = File(tmp, name)
+                        val ok = try {
+                            FileOutputStream(f).use { img.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                        } catch (t: Throwable) {
+                            Diag.error(this, "pagina $n (temporanea)", t)
+                            false
+                        }
+                        if (ok) files.add(f) else Diag.log(this, "Pagina $n non salvata")
+                    } else {
+                        val uri = try {
+                            Store.saveBitmapUri(this, img, name, folder, true)
+                        } catch (t: Throwable) {
+                            Diag.error(this, "salvataggio pagina $n", t)
+                            null
+                        }
+                        if (uri != null) uris.add(uri) else Diag.log(this, "Pagina $n non salvata")
                     }
-                    if (uri != null) uris.add(uri) else Diag.log(this, "Pagina $n non salvata")
                 }
                 val max = Prefs.get(this, Prefs.KEY_MAX_PAGES)
                 if (max in 1..autoPage) {

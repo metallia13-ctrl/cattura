@@ -22,7 +22,7 @@ Tutto resta sul tablet: niente internet, niente account.
 2. Apri l'app → **Apri impostazioni Accessibilità** → App installate → Atlante Cattura → attiva.
 3. Se l'interruttore è grigio ("impostazione con limitazioni", normale per app non dal Play Store): nell'app tocca **Info app** → ⋮ in alto a destra → **Consenti impostazioni con limitazioni** → torna e attiva.
 
-Compare un pannello sul bordo: ⋮⋮ per spostarlo, ✂ lazo, 💾 salva la coda (mostra quante immagini ci sono), ▶ sfoglia automatico (diventa ■ per fermare).
+Compare un pannello sul bordo: ⋮⋮ per spostarlo (un tocco lo rimpicciolisce), ✕ per nasconderlo (riaprendo l'app ricompare), ✂ lazo, 💾 salva la coda (mostra quante immagini ci sono), ▶ sfoglia automatico (diventa ■ per fermare).
 
 ## 3. Consigli
 

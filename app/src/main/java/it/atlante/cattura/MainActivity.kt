@@ -96,6 +96,16 @@ class MainActivity : Activity() {
                 "Se l'interruttore è grigio (\"impostazione con limitazioni\"): tocca il pulsante qui sotto, " +
                 "poi ⋮ in alto a destra → \"Consenti impostazioni con limitazioni\", e riprova."
         )
+        button("Mostra / nascondi il pannello flottante") {
+            val svc = CaptureService.instance
+            when {
+                svc == null -> toast("Prima attiva il servizio nelle impostazioni Accessibilità")
+                svc.isPanelShown() -> svc.hidePanel()
+                else -> svc.showPanelAgain()
+            }
+            ui.postDelayed({ refresh() }, 300)
+        }
+        note("Puoi nasconderlo anche con la ✕ sul pannello. Tocca ⋮⋮ per rimpicciolirlo (resta solo la maniglia).")
         button("Info app (sblocca impostazioni con limitazioni)") {
             startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
@@ -176,8 +186,9 @@ class MainActivity : Activity() {
         radio(
             Prefs.KEY_AUTO_PDF,
             listOf(
-                1 to "Crea anche un PDF con tutte le pagine (Download/Atlante)",
-                0 to "Solo le immagini"
+                Prefs.AUTO_PDF_ONLY to "Solo il PDF (nessuna immagine nella Galleria)",
+                Prefs.AUTO_BOTH to "Immagini + PDF",
+                Prefs.AUTO_IMAGES to "Solo le immagini"
             )
         )
         note(
@@ -295,10 +306,24 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Aprire l'app fa ricomparire il pannello, se era stato nascosto con ✕
+        val svc = CaptureService.instance
+        if (svc != null && !svc.isPanelShown()) {
+            svc.showPanelAgain()
+            ui.postDelayed({ refresh() }, 300)
+        }
+    }
+
     private fun refresh() {
-        val on = CaptureService.instance != null
-        statusText.text = if (on) "✅ Servizio attivo: il pannello è sul bordo dello schermo"
-        else "⚠️ Servizio non attivo"
+        val svc = CaptureService.instance
+        val on = svc != null
+        statusText.text = when {
+            svc == null -> "⚠️ Servizio non attivo"
+            svc.isPanelShown() -> "✅ Servizio attivo: il pannello è sul bordo dello schermo"
+            else -> "✅ Servizio attivo · pannello nascosto"
+        }
         statusText.setTextColor(if (on) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
         val n = Store.queueCount(this)
         queueText.text = "Immagini in coda: $n"

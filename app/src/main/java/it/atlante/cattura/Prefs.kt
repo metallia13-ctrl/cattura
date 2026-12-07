@@ -26,8 +26,11 @@ object Prefs {
     const val FORMAT_PDF = 1
     const val FORMAT_BOTH = 2
 
-    // Sfoglia automatico: PDF finale (1 = sì)
+    // Sfoglia automatico: cosa salvare
     const val KEY_AUTO_PDF = "auto_pdf"
+    const val AUTO_IMAGES = 0
+    const val AUTO_BOTH = 1
+    const val AUTO_PDF_ONLY = 2
 
     // Importa PDF
     const val KEY_PDF_WIDTH = "pdf_width"
@@ -35,6 +38,8 @@ object Prefs {
     // Posizione del pannello flottante
     const val KEY_PANEL_X = "panel_x"
     const val KEY_PANEL_Y = "panel_y"
+    const val KEY_PANEL_HIDDEN = "panel_hidden"
+    const val KEY_PANEL_COLLAPSED = "panel_collapsed"
 
     fun getInt(ctx: Context, key: String, def: Int): Int =
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getInt(key, def)

@@ -161,6 +161,9 @@ object Store {
         }
     }
 
+    fun saveJpegFile(ctx: Context, src: File, name: String, folder: String): Boolean =
+        insert(ctx, name, folder, "image/jpeg") { out -> src.inputStream().use { it.copyTo(out) } }
+
     fun saveBitmap(ctx: Context, bmp: Bitmap, name: String, folder: String, jpeg: Boolean): Boolean =
         saveBitmapUri(ctx, bmp, name, folder, jpeg) != null
 

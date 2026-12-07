@@ -11,8 +11,8 @@ android {
         applicationId = "it.atlante.cattura"
         minSdk = 30
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     // Chiave fissa: così ogni nuova versione si installa sopra la precedente
