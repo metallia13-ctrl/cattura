@@ -25,8 +25,11 @@ object Store {
 
     private var counter = 0
 
+    /** In filesDir (non nella cache): il sistema non la svuota da solo. */
     private fun queueDir(ctx: Context): File =
-        File(ctx.cacheDir, "coda").apply { mkdirs() }
+        File(ctx.filesDir, "coda").apply { mkdirs() }
+
+    fun queuePath(ctx: Context): String = queueDir(ctx).absolutePath
 
     fun queue(ctx: Context): List<File> =
         queueDir(ctx).listFiles { f -> f.name.endsWith(".png") }
@@ -40,8 +43,14 @@ object Store {
         val name = String.format(Locale.US, "q_%d_%04d.png", System.currentTimeMillis(), counter)
         val f = File(queueDir(ctx), name)
         return try {
-            FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        } catch (e: Exception) {
+            val ok = FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            if (!ok || !f.exists() || f.length() == 0L) {
+                Diag.log(ctx, "PNG non scritto (compress=$ok, dimensione=${f.length()}) in ${f.absolutePath}")
+                f.delete()
+                false
+            } else true
+        } catch (t: Throwable) {
+            Diag.error(ctx, "addToQueue", t)
             f.delete()
             false
         }
@@ -78,6 +87,7 @@ object Store {
                 saved++
             }
         }
+        Diag.log(ctx, "Salvataggio coda: $saved di ${files.size} in $folder")
         return Pair(saved, folder)
     }
 
@@ -106,17 +116,23 @@ object Store {
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val uri = try {
             resolver.insert(collection, values)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            Diag.error(ctx, "Galleria (insert $folder/$name)", t)
             null
-        } ?: return false
+        }
+        if (uri == null) {
+            Diag.log(ctx, "Galleria: impossibile creare $folder/$name")
+            return false
+        }
         return try {
             val stream = resolver.openOutputStream(uri) ?: throw IOException("stream non disponibile")
             stream.use { write(it) }
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
             true
-        } catch (e: Exception) {
-            try { resolver.delete(uri, null, null) } catch (_: Exception) { }
+        } catch (t: Throwable) {
+            Diag.error(ctx, "Galleria (scrittura $name)", t)
+            try { resolver.delete(uri, null, null) } catch (_: Throwable) { }
             false
         }
     }

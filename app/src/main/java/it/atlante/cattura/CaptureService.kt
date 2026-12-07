@@ -240,9 +240,11 @@ class CaptureService : AccessibilityService() {
                         var out: Bitmap? = null
                         try {
                             val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                            out = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                            out = hw?.copy(Bitmap.Config.ARGB_8888, true)
                             hw?.recycle()
-                        } catch (_: Exception) {
+                            if (out == null) Diag.log(this@CaptureService, "Screenshot: copia non riuscita")
+                        } catch (t: Throwable) {
+                            Diag.error(this@CaptureService, "screenshot", t)
                             out = null
                         } finally {
                             try { result.hardwareBuffer.close() } catch (_: Exception) { }
@@ -255,6 +257,7 @@ class CaptureService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
+                        Diag.log(this@CaptureService, "Screenshot fallito, codice $errorCode (tentativo $attempt)")
                         if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT && attempt < 5) {
                             handler.postDelayed({ capture(attempt + 1, cb) }, 400)
                         } else {
@@ -263,7 +266,8 @@ class CaptureService : AccessibilityService() {
                     }
                 }
             )
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            Diag.error(this, "takeScreenshot", t)
             cb(null)
         }
     }
@@ -371,7 +375,7 @@ class CaptureService : AccessibilityService() {
             row.addView(pill("✕ Esci", 0xFF757575.toInt()) { closeSelection() })
             row.addView(pill("↶ Togli ultima", 0xFF8D6E63.toInt()) {
                 Store.io.execute {
-                    val ok = Store.removeLast(this)
+                    val ok = try { Store.removeLast(this) } catch (t: Throwable) { Diag.error(this, "togli ultima", t); false }
                     handler.post {
                         toast(if (ok) "Rimossa l'ultima dalla coda" else "La coda è vuota")
                         refreshBadge()
@@ -380,15 +384,23 @@ class CaptureService : AccessibilityService() {
                 }
             })
             row.addView(pill("+ Altra", 0xFF1E88E5.toInt()) {
+                canvasView.commit()
+                Diag.log(this, "+ Altra: ${canvasView.debugState()}")
                 if (canvasView.hasSelection()) {
-                    addSelection(canvasView, shot, updateHint)
+                    addSelection(canvasView, shot, hint, updateHint)
                     canvasView.reset()
                 } else {
                     toast("Prima cerchia un'immagine")
                 }
             })
             row.addView(pill("✓ Fatto", 0xFF43A047.toInt()) {
-                if (canvasView.hasSelection()) addSelection(canvasView, shot, null)
+                canvasView.commit()
+                Diag.log(this, "✓ Fatto: ${canvasView.debugState()}")
+                if (canvasView.hasSelection()) {
+                    addSelection(canvasView, shot, null, null)
+                } else {
+                    toast("Nessun lazo disegnato: non ho aggiunto niente")
+                }
                 closeSelection()
             })
         } else {
@@ -398,6 +410,7 @@ class CaptureService : AccessibilityService() {
                 startAuto(null)
             })
             row.addView(pill("▶ Avvia", 0xFFF4511E.toInt()) {
+                canvasView.commit()
                 val r = if (canvasView.hasSelection())
                     Imaging.boundsOf(canvasView.points, shot.width, shot.height) else null
                 if (r == null) {
@@ -433,14 +446,43 @@ class CaptureService : AccessibilityService() {
         }
     }
 
-    private fun addSelection(c: LassoCanvas, shot: Bitmap, after: (() -> Unit)?) {
+    private fun addSelection(c: LassoCanvas, shot: Bitmap, hint: TextView?, after: (() -> Unit)?) {
         val pts = ArrayList(c.points)
         val mode = Prefs.get(this, Prefs.KEY_MASK)
+        var cropped: Bitmap? = null
+        try {
+            cropped = Imaging.crop(shot, pts, mode)
+        } catch (t: Throwable) {
+            Diag.error(this, "ritaglio col lazo (modo $mode)", t)
+        }
+        if (cropped == null) {
+            // Ripiego: rettangolo intorno al lazo, senza maschera
+            try {
+                cropped = Imaging.crop(shot, pts, Prefs.MASK_RECT)
+                if (cropped != null) Diag.log(this, "Usato il ritaglio rettangolare di riserva")
+            } catch (t: Throwable) {
+                Diag.error(this, "ritaglio rettangolare", t)
+            }
+        }
+        val img = cropped
+        if (img == null) {
+            Diag.log(this, "Ritaglio nullo: punti=${pts.size}, screenshot ${shot.width}x${shot.height} ${shot.config}")
+            toast("Selezione troppo piccola: riprova")
+            return
+        }
+        hint?.text = "Salvo il ritaglio…"
         Store.io.execute {
-            val cropped = Imaging.crop(shot, pts, mode)
-            val ok = cropped != null && Store.addToQueue(this, cropped)
+            var ok = false
+            try {
+                ok = Store.addToQueue(this, img)
+                Diag.log(this, "Aggiunto alla coda: ${img.width}x${img.height} → ${if (ok) "OK" else "FALLITO"}")
+            } catch (t: Throwable) {
+                Diag.error(this, "scrittura coda", t)
+            }
             handler.post {
-                if (!ok) toast("Selezione troppo piccola o errore nel ritaglio")
+                // Con "+ Altra" il conteggio compare nella barra; il toast finirebbe nello screenshot dopo
+                if (ok) { if (hint == null) toast("✓ In coda: ${Store.queueCount(this)}") }
+                else toast("Errore nel salvare il ritaglio (vedi Diagnostica nell'app)")
                 refreshBadge()
                 after?.invoke()
             }
@@ -461,7 +503,15 @@ class CaptureService : AccessibilityService() {
     private fun saveAll() {
         if (autoRunning) return
         Store.io.execute {
-            val (n, folder) = Store.saveQueue(this)
+            var n = 0
+            var folder = ""
+            try {
+                val res = Store.saveQueue(this)
+                n = res.first
+                folder = res.second
+            } catch (t: Throwable) {
+                Diag.error(this, "salvataggio coda", t)
+            }
             handler.post {
                 refreshBadge()
                 toast(
@@ -513,8 +563,16 @@ class CaptureService : AccessibilityService() {
                 return@captureClean
             }
             val region = autoRegion
-            val img = if (region != null) Imaging.cropRect(bmp, region) else bmp
-            val sig = Imaging.signature(img)
+            val prepared: Pair<Bitmap, IntArray> = try {
+                val cut = if (region != null) Imaging.cropRect(bmp, region) else bmp
+                Pair(cut, Imaging.signature(cut))
+            } catch (t: Throwable) {
+                Diag.error(this, "sfoglia automatico", t)
+                stopAuto("Errore nel ritaglio della pagina")
+                return@captureClean
+            }
+            val img = prepared.first
+            val sig = prepared.second
             val prev = autoPrev
             if (prev != null && Imaging.similar(prev, sig)) {
                 // La pagina non è cambiata: riprovo a scorrere una volta, poi mi fermo
@@ -533,9 +591,13 @@ class CaptureService : AccessibilityService() {
                 btnAuto?.textSize = 13f
                 Store.io.execute {
                     val name = String.format(Locale.US, "pagina_%03d.jpg", n)
-                    if (!Store.saveBitmap(this, img, name, folder, true)) {
-                        toast("Errore nel salvataggio della pagina $n")
+                    val ok = try {
+                        Store.saveBitmap(this, img, name, folder, true)
+                    } catch (t: Throwable) {
+                        Diag.error(this, "salvataggio pagina $n", t)
+                        false
                     }
+                    if (!ok) Diag.log(this, "Pagina $n non salvata")
                 }
                 val max = Prefs.get(this, Prefs.KEY_MAX_PAGES)
                 if (max in 1..autoPage) {

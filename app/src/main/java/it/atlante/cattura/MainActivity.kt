@@ -1,12 +1,15 @@
 package it.atlante.cattura
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -37,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var pdfText: TextView
     private lateinit var fromEt: EditText
     private lateinit var toEt: EditText
+    private lateinit var diagText: TextView
 
     @Volatile
     private var importing = false
@@ -93,7 +97,15 @@ class MainActivity : Activity() {
         queueText = label("")
         button("💾 Salva tutta la coda") {
             Store.io.execute {
-                val (n, folder) = Store.saveQueue(this)
+                var n = 0
+                var folder = ""
+                try {
+                    val res = Store.saveQueue(this)
+                    n = res.first
+                    folder = res.second
+                } catch (t: Throwable) {
+                    Diag.error(this, "salva coda (app)", t)
+                }
                 ui.post {
                     refresh()
                     CaptureService.instance?.refreshBadge()
@@ -103,7 +115,7 @@ class MainActivity : Activity() {
         }
         button("Svuota la coda") {
             Store.io.execute {
-                Store.clearQueue(this)
+                try { Store.clearQueue(this) } catch (t: Throwable) { Diag.error(this, "svuota coda", t) }
                 ui.post {
                     refresh()
                     CaptureService.instance?.refreshBadge()
@@ -156,6 +168,61 @@ class MainActivity : Activity() {
             }
         }
         pdfText = label("")
+
+        // 5 — diagnostica
+        section("5 · Diagnostica")
+        note(
+            "Se qualcosa non va, qui compare cosa è successo. \"Prova la coda\" aggiunge un'immagine di prova: " +
+                "se il contatore sale, il salvataggio funziona e il problema è nel lazo."
+        )
+        button("Prova la coda (immagine di prova)") {
+            Store.io.execute {
+                val ok = try {
+                    val b = Bitmap.createBitmap(300, 200, Bitmap.Config.ARGB_8888)
+                    b.eraseColor(0xFF1E88E5.toInt())
+                    Store.addToQueue(this, b)
+                } catch (t: Throwable) {
+                    Diag.error(this, "prova coda", t)
+                    false
+                }
+                Diag.log(this, "Prova coda: ${if (ok) "OK" else "FALLITA"}")
+                ui.post {
+                    toast(if (ok) "Immagine di prova aggiunta" else "Prova fallita: leggi qui sotto")
+                    CaptureService.instance?.refreshBadge()
+                    refresh()
+                }
+            }
+        }
+        button("Copia la diagnostica (per incollarla in chat)") {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Atlante Cattura", diagnosticReport()))
+            toast("Copiata")
+        }
+        button("Cancella la diagnostica") {
+            Diag.clear(this)
+            refresh()
+        }
+        diagText = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(0xFFF1F3F4.toInt())
+        }
+        col.addView(diagText, lp())
+    }
+
+    private fun diagnosticReport(): String {
+        val info = "Atlante Cattura ${appVersion()} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · " +
+            "${Build.MANUFACTURER} ${Build.MODEL} · servizio ${if (CaptureService.instance != null) "attivo" else "spento"} · " +
+            "coda ${Store.queueCount(this)} in ${Store.queuePath(this)}"
+        return info + "\n\n" + Diag.read(this)
+    }
+
+    private fun appVersion(): String = try {
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (_: Exception) {
+        "?"
     }
 
     override fun onResume() {
@@ -170,6 +237,7 @@ class MainActivity : Activity() {
         statusText.setTextColor(if (on) 0xFF2E7D32.toInt() else 0xFFC62828.toInt())
         val n = Store.queueCount(this)
         queueText.text = "Immagini in coda: $n"
+        diagText.text = diagnosticReport()
     }
 
     // ---------------------------------------------------------------- PDF
@@ -238,6 +306,7 @@ class MainActivity : Activity() {
             } catch (e: OutOfMemoryError) {
                 msg = "❌ Memoria esaurita: abbassa la larghezza delle immagini e riprova"
             } catch (e: Exception) {
+                Diag.error(this, "importa PDF", e)
                 msg = "❌ Errore: ${e.message}"
             }
             importing = false

@@ -31,10 +31,15 @@ Compare un pannello sul bordo: ⋮⋮ per spostarlo, ✂ lazo, 💾 salva la cod
 - Alcune app bloccano gli screenshot (contenuti protetti): in quel caso la cattura esce nera o fallisce.
 - Nel Notebook importa le immagini scegliendo la cartella in Galleria: i nomi numerati mantengono l'ordine.
 
+## Se qualcosa non funziona
+
+Nell'app, sezione **5 · Diagnostica**: "Prova la coda" verifica il salvataggio, e il registro mostra gli errori. "Copia la diagnostica" la copia per incollarla in chat.
+
 ## Struttura
 
 - `CaptureService.kt` – pannello flottante, screenshot, lazo, sfoglia automatico (servizio di accessibilità)
 - `LassoCanvas.kt` – disegno del lazo (con passaggio automatico alla S Pen se appoggi il palmo)
 - `Imaging.kt` – ritaglio e confronto pagine
 - `Store.kt` – coda e salvataggio in Galleria
-- `MainActivity.kt` – impostazioni e importazione PDF
+- `MainActivity.kt` – impostazioni, importazione PDF, diagnostica
+- `Diag.kt` – registro errori

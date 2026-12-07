@@ -58,6 +58,16 @@ class LassoCanvas(
 
     fun hasSelection(): Boolean = closed && points.size >= 3
 
+    /**
+     * Se il tratto è ancora "aperto" (Android non ha mandato il sollevamento della
+     * penna, capita con S Pen e palm rejection), lo chiude adesso.
+     */
+    fun commit() {
+        if (drawing) finish()
+    }
+
+    fun debugState(): String = "punti=${points.size} chiuso=$closed disegno=$drawing"
+
     fun reset() {
         points.clear()
         path.reset()
@@ -143,7 +153,8 @@ class LassoCanvas(
                 if (drawing && e.getPointerId(e.actionIndex) == activeId) finish()
             }
             MotionEvent.ACTION_UP -> if (drawing) finish()
-            MotionEvent.ACTION_CANCEL -> reset()
+            // Il sistema può annullare il tratto (palm rejection): se c'è un lazo valido lo teniamo
+            MotionEvent.ACTION_CANCEL -> if (drawing && points.size >= 3) finish() else reset()
         }
         return true
     }
