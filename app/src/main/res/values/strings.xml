@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Atlante Cattura</string>
+    <string name="service_label">Atlante Cattura</string>
+    <string name="service_desc">Mostra un pulsante flottante per ritagliare immagini col lazo (S Pen), metterle in coda e salvarle tutte insieme, e per sfogliare un PDF facendo lo screenshot di ogni pagina. Le immagini restano solo sul tablet.</string>
+</resources>
