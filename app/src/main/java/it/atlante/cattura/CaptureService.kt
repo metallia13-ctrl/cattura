@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
@@ -23,7 +24,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
+import java.util.Collections
 import java.util.Locale
 
 /**
@@ -60,6 +61,7 @@ class CaptureService : AccessibilityService() {
     private var autoPage = 0
     private var autoSame = 0
     private var autoPrev: IntArray? = null
+    private var autoUris: MutableList<Uri> = Collections.synchronizedList(ArrayList())
 
     // ---------------------------------------------------------------- ciclo di vita
 
@@ -88,6 +90,7 @@ class CaptureService : AccessibilityService() {
         autoRunning = false
         autoGen++
         removeOverlay()
+        hideBubble()
         panel?.let { p -> try { wm?.removeView(p) } catch (_: Exception) { } }
         panel = null
         instance = null
@@ -97,8 +100,64 @@ class CaptureService : AccessibilityService() {
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
+    /**
+     * Messaggio a fumetto disegnato dal servizio stesso. I Toast di sistema non
+     * compaiono se le notifiche dell'app sono disattivate (default per le app
+     * installate da APK su Android 13+), quindi non li usiamo.
+     */
+    private var bubble: TextView? = null
+    private val hideBubbleRunnable = Runnable { hideBubble() }
+
     private fun toast(msg: String) {
-        handler.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        handler.post { showBubble(msg) }
+    }
+
+    private fun showBubble(msg: String) {
+        Diag.log(this, "Messaggio: $msg")
+        val w = wm ?: return
+        handler.removeCallbacks(hideBubbleRunnable)
+        val existing = bubble
+        if (existing != null) {
+            existing.text = msg
+        } else {
+            val tv = TextView(this).apply {
+                text = msg
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                gravity = Gravity.CENTER
+                setPadding(dp(18), dp(12), dp(18), dp(12))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(22).toFloat()
+                    setColor(0xF0323232.toInt())
+                }
+                maxWidth = dp(480)
+            }
+            val lp = WindowManager.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = dp(60)
+            }
+            try {
+                w.addView(tv, lp)
+                bubble = tv
+            } catch (t: Throwable) {
+                Diag.error(this, "fumetto", t)
+                return
+            }
+        }
+        handler.postDelayed(hideBubbleRunnable, 3000)
+    }
+
+    private fun hideBubble() {
+        handler.removeCallbacks(hideBubbleRunnable)
+        bubble?.let { b -> try { wm?.removeView(b) } catch (_: Throwable) { } }
+        bubble = null
     }
 
     private fun roundButton(label: String, color: Int, onClick: () -> Unit): TextView =
@@ -274,6 +333,7 @@ class CaptureService : AccessibilityService() {
 
     /** Nasconde il pannello, aspetta che sparisca dallo schermo e fa lo screenshot. */
     private fun captureClean(cb: (Bitmap?) -> Unit) {
+        hideBubble() // il fumetto non deve finire nello screenshot
         setPanelVisible(false)
         handler.postDelayed({ capture(0, cb) }, 180)
     }
@@ -501,23 +561,22 @@ class CaptureService : AccessibilityService() {
     }
 
     private fun saveAll() {
-        if (autoRunning) return
+        if (autoRunning) {
+            toast("Ferma prima lo sfoglia automatico (■)")
+            return
+        }
+        Diag.log(this, "💾 premuto, in coda: ${Store.queueCount(this)}")
+        toast("Salvo…")
         Store.io.execute {
-            var n = 0
-            var folder = ""
-            try {
-                val res = Store.saveQueue(this)
-                n = res.first
-                folder = res.second
+            val msg = try {
+                Store.saveQueue(this).message
             } catch (t: Throwable) {
                 Diag.error(this, "salvataggio coda", t)
+                "Errore nel salvataggio (vedi Diagnostica)"
             }
             handler.post {
                 refreshBadge()
-                toast(
-                    if (n == 0) "La coda è vuota: prima ritaglia con ✂"
-                    else "Salvate $n immagini in ${Store.prettyFolder(folder)}"
-                )
+                toast(msg)
             }
         }
     }
@@ -532,6 +591,7 @@ class CaptureService : AccessibilityService() {
         autoSame = 0
         autoPrev = null
         autoFolder = Store.newFolder("Pagine_")
+        autoUris = Collections.synchronizedList(ArrayList())
         btnAuto?.text = "■"
         val gen = autoGen
         // Niente toast qui: finirebbe dentro il primo screenshot
@@ -545,11 +605,36 @@ class CaptureService : AccessibilityService() {
         btnAuto?.text = "▶"
         btnAuto?.textSize = 17f
         setPanelVisible(true)
+        val pages = autoPage
+        val folder = autoFolder
+        val uris = autoUris
         if (msg != null) {
             toast(
-                if (autoPage == 0) "$msg · nessuna pagina salvata"
-                else "$msg · $autoPage pagine in ${Store.prettyFolder(autoFolder)}"
+                if (pages == 0) "$msg · nessuna pagina salvata"
+                else "$msg · $pages pagine in ${Store.prettyFolder(folder)}"
             )
+        }
+        if (pages > 0 && Prefs.get(this, Prefs.KEY_AUTO_PDF) == 1) {
+            // Stesso thread dei salvataggi: parte solo quando tutte le pagine sono state scritte
+            Store.io.execute {
+                val list = synchronized(uris) { ArrayList(uris) }
+                handler.post { toast("Creo il PDF di ${list.size} pagine…") }
+                val pdfName = folder.substringAfterLast('/') + ".pdf"
+                val made = try {
+                    Store.savePdf(this, pdfName) { out ->
+                        PdfMaker.write(out, list.size, { i -> PdfMaker.decodeUri(this, list[i]) }, null)
+                    }.first
+                } catch (t: Throwable) {
+                    Diag.error(this, "PDF sfoglia automatico", t)
+                    0
+                }
+                handler.post {
+                    toast(
+                        if (made > 0) "PDF pronto: Download/Atlante/$pdfName ($made pagine)"
+                        else "PDF non creato (vedi Diagnostica)"
+                    )
+                }
+            }
         }
     }
 
@@ -587,17 +672,18 @@ class CaptureService : AccessibilityService() {
                 autoPage++
                 val n = autoPage
                 val folder = autoFolder
+                val uris = autoUris
                 btnAuto?.text = "■\n$n"
                 btnAuto?.textSize = 13f
                 Store.io.execute {
                     val name = String.format(Locale.US, "pagina_%03d.jpg", n)
-                    val ok = try {
-                        Store.saveBitmap(this, img, name, folder, true)
+                    val uri = try {
+                        Store.saveBitmapUri(this, img, name, folder, true)
                     } catch (t: Throwable) {
                         Diag.error(this, "salvataggio pagina $n", t)
-                        false
+                        null
                     }
-                    if (!ok) Diag.log(this, "Pagina $n non salvata")
+                    if (uri != null) uris.add(uri) else Diag.log(this, "Pagina $n non salvata")
                 }
                 val max = Prefs.get(this, Prefs.KEY_MAX_PAGES)
                 if (max in 1..autoPage) {

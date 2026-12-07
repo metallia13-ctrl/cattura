@@ -3,6 +3,7 @@ package it.atlante.cattura
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
@@ -71,29 +72,101 @@ object Store {
     fun prettyFolder(folder: String): String =
         "Immagini/" + folder.removePrefix(Environment.DIRECTORY_PICTURES + "/")
 
-    /** Salva tutta la coda in una nuova cartella. Ritorna (salvate, cartella). */
-    fun saveQueue(ctx: Context): Pair<Int, String> {
+    class QueueResult(val saved: Int, val message: String)
+
+    /**
+     * Salva tutta la coda come immagini, come PDF o entrambi (impostazione nell'app).
+     * I file in coda vengono cancellati solo se tutto è andato a buon fine.
+     */
+    fun saveQueue(ctx: Context): QueueResult {
         val files = queue(ctx)
-        if (files.isEmpty()) return Pair(0, "")
+        if (files.isEmpty()) return QueueResult(0, "La coda è vuota: prima ritaglia con ✂")
+        val format = Prefs.get(ctx, Prefs.KEY_QUEUE_FORMAT)
         val folder = newFolder("Lazo_")
-        var saved = 0
-        files.forEachIndexed { i, f ->
-            val name = String.format(Locale.US, "img_%03d.png", i + 1)
-            val ok = insert(ctx, name, folder, "image/png") { out ->
-                f.inputStream().use { it.copyTo(out) }
+        val parts = ArrayList<String>()
+        var savedImages = 0
+        var pdfPages = 0
+        val savedFiles = ArrayList<File>()
+
+        if (format != Prefs.FORMAT_PDF) {
+            files.forEachIndexed { i, f ->
+                val name = String.format(Locale.US, "img_%03d.png", i + 1)
+                val ok = insert(ctx, name, folder, "image/png") { out ->
+                    f.inputStream().use { it.copyTo(out) }
+                }
+                if (ok) {
+                    savedImages++
+                    savedFiles.add(f)
+                }
             }
-            if (ok) {
-                f.delete()
-                saved++
-            }
+            parts.add("$savedImages immagini in ${prettyFolder(folder)}")
         }
-        Diag.log(ctx, "Salvataggio coda: $saved di ${files.size} in $folder")
-        return Pair(saved, folder)
+        if (format != Prefs.FORMAT_IMAGES) {
+            val pdfName = folder.substringAfterLast('/') + ".pdf"
+            pdfPages = savePdf(ctx, pdfName) { out ->
+                PdfMaker.write(out, files.size, { i -> PdfMaker.decodeFile(files[i]) }, null)
+            }.first
+            parts.add(if (pdfPages > 0) "PDF di $pdfPages pagine in Download/Atlante/$pdfName" else "PDF NON creato")
+        }
+
+        when (format) {
+            Prefs.FORMAT_IMAGES -> savedFiles.forEach { it.delete() }
+            Prefs.FORMAT_PDF -> if (pdfPages > 0) files.forEach { it.delete() }
+            else -> if (pdfPages > 0 && savedImages == files.size) files.forEach { it.delete() }
+        }
+        val msg = "Salvato: " + parts.joinToString(" · ")
+        Diag.log(ctx, "Salvataggio coda (${files.size}): $msg")
+        return QueueResult(maxOf(savedImages, pdfPages), msg)
     }
 
-    fun saveBitmap(ctx: Context, bmp: Bitmap, name: String, folder: String, jpeg: Boolean): Boolean {
+    /**
+     * Crea un PDF in Download/Atlante. [write] scrive il contenuto e ritorna le pagine.
+     * Ritorna (pagine, uri); con 0 pagine il file viene eliminato.
+     */
+    fun savePdf(ctx: Context, fileName: String, write: (OutputStream) -> Int): Pair<Int, Uri?> {
+        val resolver = ctx.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Atlante")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = try {
+            resolver.insert(MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
+        } catch (t: Throwable) {
+            Diag.error(ctx, "PDF (insert $fileName)", t)
+            null
+        }
+        if (uri == null) {
+            Diag.log(ctx, "PDF: impossibile creare $fileName")
+            return Pair(0, null)
+        }
+        return try {
+            val stream = resolver.openOutputStream(uri) ?: throw IOException("stream non disponibile")
+            val pages = stream.use { write(it) }
+            if (pages <= 0) {
+                resolver.delete(uri, null, null)
+                Diag.log(ctx, "PDF $fileName: nessuna pagina valida")
+                Pair(0, null)
+            } else {
+                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                Diag.log(ctx, "PDF creato: $fileName ($pages pagine)")
+                Pair(pages, uri)
+            }
+        } catch (t: Throwable) {
+            Diag.error(ctx, "PDF (scrittura $fileName)", t)
+            try { resolver.delete(uri, null, null) } catch (_: Throwable) { }
+            Pair(0, null)
+        }
+    }
+
+    fun saveBitmap(ctx: Context, bmp: Bitmap, name: String, folder: String, jpeg: Boolean): Boolean =
+        saveBitmapUri(ctx, bmp, name, folder, jpeg) != null
+
+    fun saveBitmapUri(ctx: Context, bmp: Bitmap, name: String, folder: String, jpeg: Boolean): Uri? {
         val mime = if (jpeg) "image/jpeg" else "image/png"
-        return insert(ctx, name, folder, mime) { out ->
+        return insertUri(ctx, name, folder, mime) { out ->
             if (jpeg) bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
             else bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
         }
@@ -105,7 +178,15 @@ object Store {
         folder: String,
         mime: String,
         write: (OutputStream) -> Unit
-    ): Boolean {
+    ): Boolean = insertUri(ctx, name, folder, mime, write) != null
+
+    private fun insertUri(
+        ctx: Context,
+        name: String,
+        folder: String,
+        mime: String,
+        write: (OutputStream) -> Unit
+    ): Uri? {
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -122,18 +203,18 @@ object Store {
         }
         if (uri == null) {
             Diag.log(ctx, "Galleria: impossibile creare $folder/$name")
-            return false
+            return null
         }
         return try {
             val stream = resolver.openOutputStream(uri) ?: throw IOException("stream non disponibile")
             stream.use { write(it) }
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
             resolver.update(uri, done, null, null)
-            true
+            uri
         } catch (t: Throwable) {
             Diag.error(ctx, "Galleria (scrittura $name)", t)
             try { resolver.delete(uri, null, null) } catch (_: Throwable) { }
-            false
+            null
         }
     }
 }

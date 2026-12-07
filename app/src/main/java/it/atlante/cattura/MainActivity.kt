@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -27,7 +28,6 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import java.io.IOException
 import java.util.Locale
 
@@ -41,12 +41,20 @@ class MainActivity : Activity() {
     private lateinit var fromEt: EditText
     private lateinit var toEt: EditText
     private lateinit var diagText: TextView
+    private lateinit var banner: TextView
+    private lateinit var makePdfText: TextView
+    private lateinit var openPdfButton: Button
+    private var lastPdf: Uri? = null
+
+    @Volatile
+    private var makingPdf = false
 
     @Volatile
     private var importing = false
 
     companion object {
         private const val REQ_PDF = 42
+        private const val REQ_IMAGES = 43
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -60,6 +68,22 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         scroll.addView(col)
         setContentView(scroll)
+
+        banner = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xFF2E7D32.toInt())
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            visibility = View.GONE
+        }
+        col.addView(banner, lp(0))
+
+        // Notifiche: senza questo permesso Android 13+ blocca anche i messaggi a comparsa
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7)
+        }
 
         // 1 — servizio
         section("1 · Attiva il pulsante flottante")
@@ -94,22 +118,28 @@ class MainActivity : Activity() {
                 Prefs.MASK_RECT to "Nessuna maschera: tieni tutto il riquadro del lazo"
             )
         )
+        label("Quando premi 💾 salva:").setTypeface(null, Typeface.BOLD)
+        radio(
+            Prefs.KEY_QUEUE_FORMAT,
+            listOf(
+                Prefs.FORMAT_BOTH to "Immagini + un PDF con tutti i ritagli",
+                Prefs.FORMAT_IMAGES to "Solo le immagini",
+                Prefs.FORMAT_PDF to "Solo il PDF"
+            )
+        )
         queueText = label("")
         button("💾 Salva tutta la coda") {
             Store.io.execute {
-                var n = 0
-                var folder = ""
-                try {
-                    val res = Store.saveQueue(this)
-                    n = res.first
-                    folder = res.second
+                val msg = try {
+                    Store.saveQueue(this).message
                 } catch (t: Throwable) {
                     Diag.error(this, "salva coda (app)", t)
+                    "Errore nel salvataggio (vedi Diagnostica)"
                 }
                 ui.post {
                     refresh()
                     CaptureService.instance?.refreshBadge()
-                    toast(if (n == 0) "La coda è vuota" else "Salvate $n immagini in ${Store.prettyFolder(folder)}")
+                    toast(msg)
                 }
             }
         }
@@ -142,6 +172,14 @@ class MainActivity : Activity() {
             )
         )
         number("Ampiezza del trascinamento (% del riquadro, 10–90)", Prefs.KEY_PCT)
+        label("Alla fine:").setTypeface(null, Typeface.BOLD)
+        radio(
+            Prefs.KEY_AUTO_PDF,
+            listOf(
+                1 to "Crea anche un PDF con tutte le pagine (Download/Atlante)",
+                0 to "Solo le immagini"
+            )
+        )
         note(
             "Suggerimento: zooma in modo che una pagina riempia il riquadro e regola l'ampiezza finché " +
                 "ogni scorrimento porta esattamente alla pagina dopo (prova prima con 3 pagine)."
@@ -168,6 +206,33 @@ class MainActivity : Activity() {
             }
         }
         pdfText = label("")
+
+        // 4b — PDF da immagini
+        section("PDF da immagini già salvate")
+        note(
+            "Scegli le immagini (anche tutte quelle di una cartella Pagine_… o Lazo_…): diventano un PDF " +
+                "in Download/Atlante, una pagina per immagine, nell'ordine dei nomi dei file."
+        )
+        button("Scegli le immagini e crea il PDF") {
+            if (makingPdf) {
+                toast("Creazione del PDF già in corso")
+            } else {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                }
+                startActivityForResult(i, REQ_IMAGES)
+            }
+        }
+        makePdfText = label("")
+        openPdfButton = Button(this).apply {
+            text = "Apri l'ultimo PDF creato"
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener { openLastPdf() }
+        }
+        col.addView(openPdfButton, lp())
 
         // 5 — diagnostica
         section("5 · Diagnostica")
@@ -247,6 +312,16 @@ class MainActivity : Activity() {
         if (requestCode == REQ_PDF && resultCode == RESULT_OK) {
             data?.data?.let { importPdf(it) }
         }
+        if (requestCode == REQ_IMAGES && resultCode == RESULT_OK && data != null) {
+            val uris = ArrayList<Uri>()
+            val clip = data.clipData
+            if (clip != null) {
+                for (k in 0 until clip.itemCount) clip.getItemAt(k).uri?.let { uris.add(it) }
+            } else {
+                data.data?.let { uris.add(it) }
+            }
+            if (uris.isEmpty()) toast("Nessuna immagine scelta") else makePdfFromImages(uris)
+        }
     }
 
     private fun displayName(uri: Uri): String {
@@ -262,6 +337,74 @@ class MainActivity : Activity() {
         val clean = name.removeSuffix(".pdf").removeSuffix(".PDF")
             .replace(Regex("[^A-Za-z0-9À-ÿ_-]+"), "_").trim('_')
         return clean.take(40).ifEmpty { "documento" }
+    }
+
+    private fun fileName(uri: Uri): String {
+        var name: String? = null
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx)
+                }
+            }
+        } catch (_: Exception) { }
+        return name ?: uri.lastPathSegment ?: ""
+    }
+
+    private fun makePdfFromImages(picked: List<Uri>) {
+        makingPdf = true
+        makePdfText.text = "Preparo ${picked.size} immagini…"
+        Thread {
+            var msg: String
+            try {
+                val sorted = picked.map { Pair(it, fileName(it)) }
+                    .sortedWith { a, b -> PdfMaker.naturalOrder.compare(a.second, b.second) }
+                    .map { it.first }
+                val stamp = Store.newFolder("PDF_").substringAfterLast('/').removePrefix("PDF_")
+                val name = "Immagini_$stamp.pdf"
+                val res = Store.savePdf(this, name) { out ->
+                    PdfMaker.write(out, sorted.size, { i -> PdfMaker.decodeUri(this, sorted[i]) }) { done ->
+                        ui.post { makePdfText.text = "Pagina $done di ${sorted.size}…" }
+                    }
+                }
+                msg = if (res.first > 0) {
+                    val u = res.second
+                    ui.post {
+                        lastPdf = u
+                        openPdfButton.visibility = View.VISIBLE
+                    }
+                    "✅ PDF di ${res.first} pagine in Download/Atlante/$name"
+                } else {
+                    "❌ PDF non creato: nessuna immagine leggibile"
+                }
+            } catch (e: OutOfMemoryError) {
+                msg = "❌ Memoria esaurita durante il PDF"
+            } catch (e: Exception) {
+                Diag.error(this, "PDF da immagini", e)
+                msg = "❌ Errore: ${e.message}"
+            }
+            makingPdf = false
+            val finalMsg = msg
+            ui.post {
+                makePdfText.text = finalMsg
+                toast(finalMsg)
+            }
+        }.start()
+    }
+
+    private fun openLastPdf() {
+        val u = lastPdf ?: return
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(u, "application/pdf")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            )
+        } catch (e: Exception) {
+            toast("Nessuna app per aprire PDF: lo trovi in Download/Atlante")
+        }
     }
 
     private fun importPdf(uri: Uri) {
@@ -317,7 +460,16 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- piccoli costruttori di UI
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    /** Messaggio in cima alla pagina (i Toast possono essere bloccati dal sistema). */
+    private fun toast(s: String) {
+        banner.text = s
+        banner.visibility = View.VISIBLE
+        (col.parent as? ScrollView)?.smoothScrollTo(0, 0)
+        ui.removeCallbacks(hideBanner)
+        ui.postDelayed(hideBanner, 6000)
+    }
+
+    private val hideBanner = Runnable { banner.visibility = View.GONE }
 
     private fun lp(top: Int = 6): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(

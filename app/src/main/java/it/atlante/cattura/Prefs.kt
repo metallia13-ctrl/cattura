@@ -20,6 +20,15 @@ object Prefs {
     const val SCROLL_LEFT = 1
     const val SCROLL_PAGE = 2
 
+    // Cosa produce 💾 per la coda
+    const val KEY_QUEUE_FORMAT = "queue_format"
+    const val FORMAT_IMAGES = 0
+    const val FORMAT_PDF = 1
+    const val FORMAT_BOTH = 2
+
+    // Sfoglia automatico: PDF finale (1 = sì)
+    const val KEY_AUTO_PDF = "auto_pdf"
+
     // Importa PDF
     const val KEY_PDF_WIDTH = "pdf_width"
 
@@ -41,6 +50,8 @@ object Prefs {
         KEY_SCROLL -> SCROLL_UP
         KEY_PCT -> 60
         KEY_PDF_WIDTH -> 2000
+        KEY_QUEUE_FORMAT -> FORMAT_BOTH
+        KEY_AUTO_PDF -> 1
         else -> 0
     }
 
